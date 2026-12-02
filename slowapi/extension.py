@@ -481,11 +481,28 @@ class Limiter:
         return headers
 
     def __evaluate_limits(
-        self, request: Request, endpoint: str, limits: List[Limit]
+        self,
+        request: Request,
+        endpoint: str,
+        limits: List[Limit],
+        application_count: int = 0,
+        checked_by_backend: Optional[Dict[RateLimiter, Set[int]]] = None,
     ) -> None:
         failed_limit = None
         limit_for_header = None
-        for lim in limits:
+        application_backend = self.limiter if application_count else None
+        checked_application_limits = (
+            checked_by_backend.setdefault(application_backend, set())
+            if checked_by_backend is not None and application_backend is not None
+            else None
+        )
+        for index, lim in enumerate(limits):
+            if (
+                index < application_count
+                and checked_application_limits is not None
+                and index in checked_application_limits
+            ):
+                continue
             limit_scope = lim.scope or endpoint
             if getattr(lim, "_exempt_when_takes_request", False):
                 if lim.is_exempt(request):
@@ -511,7 +528,12 @@ class Limiter:
                     limit_for_header = (lim.limit, args)
 
                 cost = lim.cost(request) if callable(lim.cost) else lim.cost
-                if not self.limiter.hit(lim.limit, *args, cost=cost):
+                backend = application_backend or self.limiter
+                allowed = backend.hit(lim.limit, *args, cost=cost)
+                if allowed and index < application_count:
+                    assert checked_application_limits is not None
+                    checked_application_limits.add(index)
+                if not allowed:
                     self.logger.warning(
                         "ratelimit %s (%s) exceeded at endpoint: %s",
                         lim.limit,
@@ -601,6 +623,8 @@ class Limiter:
 
         try:
             all_limits: List[Limit] = []
+            application_count = 0
+            checked_by_backend: Optional[Dict[RateLimiter, Set[int]]] = None
             if self._storage_dead and self._fallback_limiter:
                 if in_middleware and endpoint_func_name in self.__marked_for_limiting:
                     pass
@@ -613,11 +637,18 @@ class Limiter:
                         all_limits = list(itertools.chain(*self._in_memory_fallback))
             if not all_limits:
                 route_limits: List[Limit] = limits + dynamic_limits
-                all_limits = (
-                    list(itertools.chain(*self._application_limits))
-                    if in_middleware
-                    else []
-                )
+                if self._application_limits:
+                    state = getattr(request.state, "_slowapi_application_limits", None)
+                    if state is None:
+                        state = request.state._slowapi_application_limits = {}
+                    if self not in state:
+                        state[self] = (
+                            list(itertools.chain(*self._application_limits)),
+                            {},
+                        )
+                    application_limits, checked_by_backend = state[self]
+                    all_limits = list(application_limits)
+                    application_count = len(all_limits)
                 all_limits += route_limits
                 combined_defaults = all(
                     not limit.override_defaults for limit in route_limits
@@ -632,7 +663,13 @@ class Limiter:
                 ):
                     all_limits += list(itertools.chain(*self._default_limits))
             # actually check the limits, so far we've only computed the list of limits to check
-            self.__evaluate_limits(request, _endpoint_key, all_limits)
+            self.__evaluate_limits(
+                request,
+                _endpoint_key,
+                all_limits,
+                application_count,
+                checked_by_backend,
+            )
         except Exception as e:  # no qa
             if isinstance(e, RateLimitExceeded):
                 raise
