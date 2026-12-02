@@ -26,6 +26,18 @@ The tests show a lot of different use cases that are not all covered here.
     app.add_route("/home", homepage)
 ```
 
+## Apply a shared application limit
+
+Use `application_limits` for a quota shared across routes for each key returned
+by `key_func`. Add one of the SlowAPI middleware classes to apply the limit to
+routes without a limiter decorator. Routes decorated with `limit` or
+`shared_limit` also consume the application quota, in addition to their own
+limits. Routes decorated with `exempt` do not consume it.
+
+```python
+limiter = Limiter(key_func=get_remote_address, application_limits=["100/minute"])
+```
+
 ## Exempt a route from the global limit
 
 ```python

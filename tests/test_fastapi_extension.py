@@ -9,6 +9,23 @@ from tests import TestSlowapi
 
 
 class TestDecorators(TestSlowapi):
+    def test_application_limit_shared_between_routes(self, build_fastapi_app):
+        app, limiter = build_fastapi_app(application_limits=["2/minute"])
+
+        @app.get("/limited")
+        @limiter.limit("10/minute")
+        async def limited(request: Request):
+            return {"ok": True}
+
+        @app.get("/ordinary")
+        def ordinary(request: Request):
+            return {"ok": True}
+
+        with TestClient(app) as client:
+            assert client.get("/limited").status_code == 200
+            assert client.get("/ordinary").status_code == 200
+            assert client.get("/limited").status_code == 429
+
     def test_single_decorator(self, build_fastapi_app):
         app, limiter = build_fastapi_app(key_func=get_ipaddr)
 

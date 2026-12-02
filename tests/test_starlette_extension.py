@@ -2,15 +2,333 @@ import time
 
 import hiro  # type: ignore
 import pytest  # type: ignore
+from mock import mock  # type: ignore
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 from starlette.testclient import TestClient
 
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_ipaddr, get_remote_address
 from tests import TestSlowapi
 
 
 class TestDecorators(TestSlowapi):
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_application_limit_not_recharged_after_default_error(
+        self, build_starlette_app, is_async
+    ):
+        calls = []
+
+        def key_func(request: Request):
+            calls.append(True)
+            if len(calls) == 2:
+                raise RuntimeError("default limit key failed")
+            return "client"
+
+        app, limiter = build_starlette_app(
+            key_func=key_func,
+            application_limits=["2/minute"],
+            default_limits=["100/minute"],
+            swallow_errors=True,
+        )
+
+        async def async_endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        def sync_endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        endpoint = limiter.limit(lambda: "100/minute")(
+            async_endpoint if is_async else sync_endpoint
+        )
+        app.add_route("/limited", endpoint)
+        with TestClient(app) as client:
+            assert client.get("/limited").status_code == 200
+            assert limiter._storage.get("LIMITER/client/global/2/1/minute") == 1
+            assert client.get("/limited").status_code == 200
+            assert client.get("/limited").status_code == 429
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_application_limits_retry_only_unchecked_after_error(
+        self, build_starlette_app, is_async
+    ):
+        app, limiter = build_starlette_app(
+            key_func=lambda: "client",
+            application_limits=["2/minute", "3/minute"],
+            swallow_errors=True,
+        )
+        original_hit = limiter._limiter.hit
+        failed = []
+
+        def fail_second_once(item, *args, **kwargs):
+            if item.amount == 3 and not failed:
+                failed.append(True)
+                raise RuntimeError("storage error before second hit")
+            return original_hit(item, *args, **kwargs)
+
+        async def async_endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        def sync_endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        endpoint = limiter.limit(lambda: "100/minute")(
+            async_endpoint if is_async else sync_endpoint
+        )
+        app.add_route("/limited", endpoint)
+        with mock.patch.object(limiter._limiter, "hit", side_effect=fail_second_once):
+            with TestClient(app) as client:
+                assert client.get("/limited").status_code == 200
+                assert limiter._storage.get("LIMITER/client/global/2/1/minute") == 1
+                assert limiter._storage.get("LIMITER/client/global/3/1/minute") == 1
+                assert client.get("/limited").status_code == 200
+                assert client.get("/limited").status_code == 429
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_application_limits_fallback_and_recovery(
+        self, build_starlette_app, is_async
+    ):
+        app, limiter = build_starlette_app(
+            key_func=lambda: "client",
+            application_limits=["2/minute", "3/minute"],
+            in_memory_fallback_enabled=True,
+        )
+        original_hit = limiter._limiter.hit
+        failed = []
+
+        def fail_second_once(item, *args, **kwargs):
+            if item.amount == 3 and not failed:
+                failed.append(True)
+                raise ConnectionError("storage error before second hit")
+            return original_hit(item, *args, **kwargs)
+
+        async def async_endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        def sync_endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        endpoint = limiter.limit(lambda: "100/minute")(
+            async_endpoint if is_async else sync_endpoint
+        )
+        app.add_route("/limited", endpoint)
+        with mock.patch.object(limiter._limiter, "hit", side_effect=fail_second_once):
+            with TestClient(app) as client:
+                assert client.get("/limited").status_code == 200
+                assert limiter._storage_dead
+                assert limiter._storage.get("LIMITER/client/global/2/1/minute") == 1
+                assert (
+                    limiter._fallback_storage.get("LIMITER/client/global/2/1/minute")
+                    == 1
+                )
+                assert (
+                    limiter._fallback_storage.get("LIMITER/client/global/3/1/minute")
+                    == 1
+                )
+                assert client.get("/limited").status_code == 200
+                assert client.get("/limited").status_code == 429
+                limiter._fallback_storage.reset()
+                limiter._Limiter__last_check_backend = 0
+                assert client.get("/limited").status_code == 200
+                assert not limiter._storage_dead
+                assert client.get("/limited").status_code == 429
+
+    def test_application_limit_storage_failure_without_fallback(
+        self, build_starlette_app
+    ):
+        app, limiter = build_starlette_app(
+            key_func=lambda: "client", application_limits=["1/minute"]
+        )
+        app.add_exception_handler(
+            ConnectionError, lambda request, exc: PlainTextResponse("unavailable", 503)
+        )
+
+        @limiter.limit("100/minute")
+        async def endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/limited", endpoint)
+        original_hit = limiter._limiter.hit
+        with mock.patch.object(
+            limiter._limiter,
+            "hit",
+            side_effect=[ConnectionError("storage unavailable")],
+        ):
+            with TestClient(app) as client:
+                assert client.get("/limited").status_code == 503
+        with mock.patch.object(limiter._limiter, "hit", side_effect=original_hit):
+            with TestClient(app) as client:
+                assert client.get("/limited").status_code == 200
+                assert client.get("/limited").status_code == 429
+
+    def test_explicit_fallback_limits_after_storage_failure(self, build_starlette_app):
+        app, limiter = build_starlette_app(
+            key_func=lambda: "client",
+            application_limits=["5/minute"],
+            in_memory_fallback=["1/minute"],
+        )
+
+        @limiter.limit(lambda: "100/minute")
+        async def endpoint(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/limited", endpoint)
+        with mock.patch.object(
+            limiter._limiter, "hit", side_effect=ConnectionError("storage unavailable")
+        ):
+            with TestClient(app) as client:
+                assert client.get("/limited").status_code == 200
+                assert limiter._storage_dead
+                assert client.get("/limited").status_code == 429
+
+    def test_application_limit_on_decorated_route_without_middleware(self):
+        limiter = Limiter(key_func=get_remote_address, application_limits=["1/minute"])
+        app = Starlette()
+        app.state.limiter = limiter
+        app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+        @limiter.limit("10/minute")
+        async def limited(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/limited", limited)
+        with TestClient(app) as client:
+            assert client.get("/limited").status_code == 200
+            assert client.get("/limited").status_code == 429
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_application_limit_on_decorated_routes(self, build_starlette_app, is_async):
+        app, limiter = build_starlette_app(application_limits=["2/minute"])
+        calls = []
+
+        async def async_endpoint(request: Request):
+            calls.append(True)
+            return PlainTextResponse("test")
+
+        def sync_endpoint(request: Request):
+            calls.append(True)
+            return PlainTextResponse("test")
+
+        limited = limiter.limit("100/minute")(
+            async_endpoint if is_async else sync_endpoint
+        )
+
+        async def ordinary(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/limited", limited)
+        app.add_route("/ordinary", ordinary)
+
+        with TestClient(app) as client:
+            assert client.get("/limited").status_code == 200
+            assert client.get("/ordinary").status_code == 200
+            assert client.get("/limited").status_code == 429
+            assert len(calls) == 1
+
+    def test_application_limit_with_dynamic_decorator(self, build_starlette_app):
+        app, limiter = build_starlette_app(application_limits=["2/minute"])
+
+        @limiter.limit(lambda: "100/minute")
+        async def dynamic(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/dynamic", dynamic)
+        with TestClient(app) as client:
+            assert client.get("/dynamic").status_code == 200
+            assert client.get("/dynamic").status_code == 200
+            assert client.get("/dynamic").status_code == 429
+
+    def test_application_limit_with_shared_and_stacked_decorators(
+        self, build_starlette_app
+    ):
+        app, limiter = build_starlette_app(application_limits=["2/minute"])
+        shared = limiter.shared_limit("10/minute", "shared")
+
+        @limiter.limit("20/minute")
+        @shared
+        async def first(request: Request):
+            return PlainTextResponse("test")
+
+        @shared
+        async def second(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/first", first)
+        app.add_route("/second", second)
+        with TestClient(app) as client:
+            assert client.get("/first").status_code == 200
+            assert client.get("/second").status_code == 200
+            assert client.get("/first").status_code == 429
+
+    def test_application_limit_with_other_limits(self, build_starlette_app):
+        app, limiter = build_starlette_app(
+            application_limits=["20/minute"], default_limits=["1/minute"]
+        )
+        shared = limiter.shared_limit("1/minute", "shared")
+
+        @limiter.limit("2/minute")
+        async def individual(request: Request):
+            return PlainTextResponse("test")
+
+        @limiter.limit("5/minute", override_defaults=False)
+        async def combined(request: Request):
+            return PlainTextResponse("test")
+
+        @shared
+        async def first_shared(request: Request):
+            return PlainTextResponse("test")
+
+        @shared
+        async def second_shared(request: Request):
+            return PlainTextResponse("test")
+
+        @limiter.exempt
+        async def exempt(request: Request):
+            return PlainTextResponse("test")
+
+        async def ordinary(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/individual", individual)
+        app.add_route("/combined", combined)
+        app.add_route("/shared1", first_shared)
+        app.add_route("/shared2", second_shared)
+        app.add_route("/exempt", exempt)
+        app.add_route("/ordinary", ordinary)
+
+        with TestClient(app) as client:
+            for _ in range(25):
+                assert client.get("/exempt").status_code == 200
+            assert client.get("/individual").status_code == 200
+            assert client.get("/individual").status_code == 200
+            assert client.get("/individual").status_code == 429
+            assert client.get("/combined").status_code == 200
+            assert client.get("/combined").status_code == 429
+            assert client.get("/shared1").status_code == 200
+            assert client.get("/shared2").status_code == 429
+            assert client.get("/ordinary").status_code == 200
+            assert client.get("/ordinary").status_code == 429
+
+    def test_application_limit_headers(self, build_starlette_app):
+        app, limiter = build_starlette_app(
+            application_limits=["1/minute"], headers_enabled=True
+        )
+
+        @limiter.limit("10/minute")
+        async def limited(request: Request):
+            return PlainTextResponse("test")
+
+        app.add_route("/limited", limited)
+        with TestClient(app) as client:
+            assert client.get("/limited").status_code == 200
+            response = client.get("/limited")
+            assert response.status_code == 429
+            assert response.headers["X-RateLimit-Limit"] == "1"
+            assert response.headers["X-RateLimit-Remaining"] == "0"
+            assert int(response.headers["Retry-After"]) > 0
+
     def test_single_decorator_async(self, build_starlette_app):
         app, limiter = build_starlette_app(key_func=get_ipaddr)
 
