@@ -1,5 +1,11 @@
 # Change Log
 
+## [Unreleased]
+
+### Fixed
+
+- Enforce the limits of every `Limiter` that decorates an endpoint, not only the outermost one (#258)
+
 ## [0.1.10] - 2026-06-13
 
 ### Changed
