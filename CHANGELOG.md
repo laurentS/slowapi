@@ -1,5 +1,11 @@
 # Change Log
 
+## [Unreleased]
+
+### Fixed
+
+- Fall back to in-memory storage for a request already in flight when the storage goes down (thanks @RanjeetIITJ) #318
+
 ## [0.1.10] - 2026-06-13
 
 ### Changed
