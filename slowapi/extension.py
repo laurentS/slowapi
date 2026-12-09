@@ -383,8 +383,11 @@ class Limiter:
                 raise Exception(
                     "parameter `response` must be an instance of starlette.responses.Response"
                 )
+            # Read one storage for this response. A peer can mark the shared
+            # flag during the call, and that must not change which backend we use.
+            limiter = self.limiter
             try:
-                window_stats: Tuple[int, int] = self.limiter.get_window_stats(
+                window_stats: Tuple[int, int] = limiter.get_window_stats(
                     current_limit[0], *current_limit[1]
                 )
                 reset_in = 1 + window_stats[0]
@@ -412,14 +415,18 @@ class Limiter:
                     if self._retry_after == "http-date"
                     else str(int(reset_in - time.time()))
                 )
-            except:
-                if self._in_memory_fallback and not self._storage_dead:
-                    self.logger.warning(
-                        "Rate limit storage unreachable - falling back to"
-                        " in-memory storage"
-                    )
-                    self._storage_dead = True
-                    response = self._inject_headers(response, current_limit)
+            except Exception:
+                if (
+                    self._in_memory_fallback_enabled
+                    and limiter is not self._fallback_limiter
+                ):
+                    if not self._storage_dead:
+                        self.logger.warning(
+                            "Rate limit storage unreachable - falling back to"
+                            " in-memory storage"
+                        )
+                        self._storage_dead = True
+                    return self._inject_headers(response, current_limit)
                 if self._swallow_errors:
                     self.logger.exception(
                         "Failed to update rate limit headers. Swallowing error"
@@ -439,8 +446,10 @@ class Limiter:
         -> supports ASGI Middlewares.
         """
         if self.enabled and self._headers_enabled and current_limit is not None:
+            # Same as _inject_headers: stay on the storage this request started with.
+            limiter = self.limiter
             try:
-                window_stats: Tuple[int, int] = self.limiter.get_window_stats(
+                window_stats: Tuple[int, int] = limiter.get_window_stats(
                     current_limit[0], *current_limit[1]
                 )
                 reset_in = 1 + window_stats[0]
@@ -465,13 +474,17 @@ class Limiter:
                     else str(int(reset_in - time.time()))
                 )
             except Exception:
-                if self._in_memory_fallback and not self._storage_dead:
-                    self.logger.warning(
-                        "Rate limit storage unreachable - falling back to"
-                        " in-memory storage"
-                    )
-                    self._storage_dead = True
-                    headers = self._inject_asgi_headers(headers, current_limit)
+                if (
+                    self._in_memory_fallback_enabled
+                    and limiter is not self._fallback_limiter
+                ):
+                    if not self._storage_dead:
+                        self.logger.warning(
+                            "Rate limit storage unreachable - falling back to"
+                            " in-memory storage"
+                        )
+                        self._storage_dead = True
+                    return self._inject_asgi_headers(headers, current_limit)
                 if self._swallow_errors:
                     self.logger.exception(
                         "Failed to update rate limit headers. Swallowing error"
@@ -481,7 +494,11 @@ class Limiter:
         return headers
 
     def __evaluate_limits(
-        self, request: Request, endpoint: str, limits: List[Limit]
+        self,
+        request: Request,
+        endpoint: str,
+        limits: List[Limit],
+        limiter: RateLimiter,
     ) -> None:
         failed_limit = None
         limit_for_header = None
@@ -511,7 +528,7 @@ class Limiter:
                     limit_for_header = (lim.limit, args)
 
                 cost = lim.cost(request) if callable(lim.cost) else lim.cost
-                if not self.limiter.hit(lim.limit, *args, cost=cost):
+                if not limiter.hit(lim.limit, *args, cost=cost):
                     self.logger.warning(
                         "ratelimit %s (%s) exceeded at endpoint: %s",
                         lim.limit,
@@ -599,6 +616,9 @@ class Limiter:
                             e,
                         )
 
+        # Captured before the try so an error while building the limit list
+        # still knows which storage this request was using.
+        limiter = self.limiter
         try:
             all_limits: List[Limit] = []
             if self._storage_dead and self._fallback_limiter:
@@ -631,21 +651,33 @@ class Limiter:
                     or combined_defaults
                 ):
                     all_limits += list(itertools.chain(*self._default_limits))
-            # actually check the limits, so far we've only computed the list of limits to check
-            self.__evaluate_limits(request, _endpoint_key, all_limits)
+            # Re-read after a possible recovery. Every limit in this check
+            # uses that one backend, even if another request flips the flag.
+            limiter = self.limiter
+            self.__evaluate_limits(request, _endpoint_key, all_limits, limiter)
         except Exception as e:  # no qa
             if isinstance(e, RateLimitExceeded):
                 raise
-            if self._in_memory_fallback_enabled and not self._storage_dead:
-                self.logger.warning(
-                    "Rate limit storage unreachable - falling back to"
-                    " in-memory storage"
-                )
-                self._storage_dead = True
+            # Fall back when the storage this request used failed. The shared
+            # flag only means some other request already noticed the outage.
+            if (
+                self._in_memory_fallback_enabled
+                and limiter is not self._fallback_limiter
+            ):
+                if not self._storage_dead:
+                    self.logger.warning(
+                        "Rate limit storage unreachable - falling back to"
+                        " in-memory storage"
+                    )
+                    self._storage_dead = True
                 self._check_request_limit(request, endpoint_func, in_middleware)
             else:
                 if self._swallow_errors:
                     self.logger.exception("Failed to rate limit. Swallowing error")
+                    # The check stopped before it could record a limit. Header
+                    # injection still reads this attribute.
+                    if not hasattr(request.state, "view_rate_limit"):
+                        request.state.view_rate_limit = None
                 else:
                     raise
 
